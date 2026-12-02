@@ -1,0 +1,64 @@
+# Copy this file into any product repository as: .github/workflows/factory.yml
+# Prerequisite in the product repository:
+#   1. Settings -> Actions -> General -> Workflow permissions:
+#      Enable "Read and write permissions" AND check "Allow GitHub Actions to create and approve pull requests".
+#   2. Settings -> Secrets and variables -> Actions:
+#      Add secret OPENROUTER_API_KEY (or run: gh secret set OPENROUTER_API_KEY -R mkwski/<product-repo>)
+
+name: Software Factory
+
+on:
+  # Trigger 1: Add the "factory" label to any Issue
+  issues:
+    types: [labeled]
+
+  # Trigger 2: Comment "/factory" on an Issue (restricted to repo owner/collaborators)
+  issue_comment:
+    types: [created]
+
+  # Trigger 3: Run manually from the Actions tab
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number to implement (optional if task_prompt is provided)"
+        required: false
+        type: string
+        default: ""
+      task_prompt:
+        description: "Custom task instructions (optional)"
+        required: false
+        type: string
+        default: ""
+      harness:
+        description: "Agent harness"
+        required: false
+        type: choice
+        options:
+          - opencode
+          - hermes
+        default: "opencode"
+
+jobs:
+  run-factory:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'factory') ||
+      (
+        github.event_name == 'issue_comment' &&
+        !github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/factory') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    uses: mkwski/software-factory/.github/workflows/factory-worker.yml@main
+    with:
+      issue_number: ${{ format('{0}', inputs.issue_number || github.event.issue.number || '') }}
+      task_prompt: ${{ inputs.task_prompt || github.event.comment.body || '' }}
+      harness: ${{ inputs.harness || 'opencode' }}
+      # Customize per product repository (e.g. "npm test", "pytest", "cargo test"):
+      verify_cmd: ""
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

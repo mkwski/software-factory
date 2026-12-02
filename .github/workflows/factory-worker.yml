@@ -1,0 +1,206 @@
+name: Software Factory Worker
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        description: "GitHub Issue number in the calling product repo (optional if task_prompt is set)"
+        required: false
+        type: string
+        default: ""
+      task_prompt:
+        description: "Ad-hoc task instructions (can be used alone or alongside issue_number)"
+        required: false
+        type: string
+        default: ""
+      harness:
+        description: "Agent harness to run: 'opencode' or 'hermes'"
+        required: false
+        type: string
+        default: "opencode"
+      model:
+        description: "Optional explicit model slug override (e.g. 'qwen/qwen3-coder:free')"
+        required: false
+        type: string
+        default: ""
+      verify_cmd:
+        description: "Optional deterministic test/lint command (e.g. 'npm test' or 'pytest')"
+        required: false
+        type: string
+        default: ""
+      base_branch:
+        description: "Optional base branch in product repo (defaults to repo default branch)"
+        required: false
+        type: string
+        default: ""
+      factory_ref:
+        description: "Git ref of mkwski/software-factory to check out"
+        required: false
+        type: string
+        default: "main"
+    secrets:
+      OPENROUTER_API_KEY:
+        description: "OpenRouter API key for :free tier models"
+        required: false
+
+# Queue runs per GitHub owner so concurrent issues do not trip OpenRouter's 20 RPM free cap
+concurrency:
+  group: software-factory-${{ github.repository_owner }}
+  cancel-in-progress: false
+
+jobs:
+  factory-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout Product Repository
+        uses: actions/checkout@v4
+        with:
+          path: product
+          ref: ${{ inputs.base_branch }}
+          fetch-depth: 0
+
+      - name: Checkout Software Factory
+        uses: actions/checkout@v4
+        with:
+          repository: mkwski/software-factory
+          ref: ${{ inputs.factory_ref }}
+          path: factory
+
+      - name: Install Agent Harness (${{ inputs.harness }})
+        env:
+          HARNESS: ${{ inputs.harness }}
+        run: |
+          set -euo pipefail
+          if [ "$HARNESS" = "hermes" ]; then
+            curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
+          elif [ "$HARNESS" = "opencode" ]; then
+            curl -fsSL https://opencode.ai/install | bash
+          else
+            echo "Unsupported harness: $HARNESS (expected 'opencode' or 'hermes')" >&2
+            exit 1
+          fi
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare Feature Branch & Task Prompt
+        id: prep
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUM: ${{ inputs.issue_number }}
+          TASK_PROMPT: ${{ inputs.task_prompt }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ISSUE_NUM" ] && [ -z "$TASK_PROMPT" ]; then
+            echo "ERROR: Either 'issue_number' or 'task_prompt' must be provided." >&2
+            exit 1
+          fi
+
+          BASE_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          if [ -n "$ISSUE_NUM" ]; then
+            BRANCH_NAME="factory/issue-${ISSUE_NUM}"
+          else
+            BRANCH_NAME="factory/task-${GITHUB_RUN_NUMBER}"
+          fi
+
+          git checkout -B "$BRANCH_NAME"
+
+          PROMPT_FILE="$RUNNER_TEMP/task-prompt.md"
+          : > "$PROMPT_FILE"
+
+          if [ -n "$ISSUE_NUM" ]; then
+            ISSUE_TITLE="$(gh issue view "$ISSUE_NUM" --json title --jq '.title')"
+            echo "issue_title=$ISSUE_TITLE" >> "$GITHUB_OUTPUT"
+            gh issue view "$ISSUE_NUM" --json title,body,comments \
+              --jq '
+                "# Issue #" + "'"$ISSUE_NUM"'" + ": " + .title + "\n\n" +
+                ((.body // "_No description provided._")) +
+                (if (.comments | length) > 0 then
+                  "\n\n## Issue Discussion\n" +
+                  (.comments | map("### @" + .author.login + "\n" + .body) | join("\n\n"))
+                else "" end)
+              ' >> "$PROMPT_FILE"
+          else
+            echo "issue_title=Ad-hoc task #${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$TASK_PROMPT" ]; then
+            {
+              echo ""
+              echo "## Task Instructions"
+              printf '%s\n' "$TASK_PROMPT"
+            } >> "$PROMPT_FILE"
+          fi
+
+          echo "base_branch=$BASE_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+          echo "prompt_file=$PROMPT_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Run Software Factory Agent
+        working-directory: product
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HARNESS: ${{ inputs.harness }}
+          MODEL: ${{ inputs.model }}
+          VERIFY_CMD: ${{ inputs.verify_cmd }}
+        run: |
+          bash "$GITHUB_WORKSPACE/factory/scripts/run-factory.sh" "${{ steps.prep.outputs.prompt_file }}"
+
+      - name: Commit Changes & Open Pull Request
+        working-directory: product
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUM: ${{ inputs.issue_number }}
+          ISSUE_TITLE: ${{ steps.prep.outputs.issue_title }}
+          BASE_BRANCH: ${{ steps.prep.outputs.base_branch }}
+          BRANCH_NAME: ${{ steps.prep.outputs.branch_name }}
+          HARNESS: ${{ inputs.harness }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No file changes were produced by the agent." >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          if [ -n "$ISSUE_NUM" ]; then
+            COMMIT_MSG="feat: resolve #${ISSUE_NUM} (${ISSUE_TITLE})"
+            PR_TITLE="feat: ${ISSUE_TITLE} (#${ISSUE_NUM})"
+            CLOSES_LINE="Closes #${ISSUE_NUM}"
+          else
+            COMMIT_MSG="feat: factory task #${GITHUB_RUN_NUMBER}"
+            PR_TITLE="feat: Factory task #${GITHUB_RUN_NUMBER}"
+            CLOSES_LINE="Triggered via manual factory dispatch."
+          fi
+
+          git commit -m "$COMMIT_MSG"
+          git push --force-with-lease -u origin "$BRANCH_NAME"
+
+          if gh pr view "$BRANCH_NAME" >/dev/null 2>&1; then
+            PR_URL="$(gh pr view "$BRANCH_NAME" --json url --jq '.url')"
+            echo "Updated existing Pull Request: $PR_URL"
+          else
+            PR_BODY="$(printf '%s\n\n---\nGenerated by [mkwski/software-factory](https://github.com/mkwski/software-factory) using `%s`.' "$CLOSES_LINE" "$HARNESS")"
+            if PR_URL="$(gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$BRANCH_NAME" \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY")"; then
+              echo "Created Pull Request: $PR_URL"
+            else
+              echo "ERROR: Pushed branch '$BRANCH_NAME', but 'gh pr create' failed." >&2
+              echo "Ensure 'Allow GitHub Actions to create and approve pull requests' is checked under Settings -> Actions -> General in the product repository." >&2
+              exit 1
+            fi
+          fi
